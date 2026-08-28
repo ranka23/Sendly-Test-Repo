@@ -1,10 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
+/**
+ * Shared file-upload hook used by every upload surface in this repo
+ * (`Login.tsx` and `components/FileUpload.tsx`).
+ *
+ * It centralises the three behaviours the bounty contracts require:
+ *   1. Synchronous client-side validation against a max size (and accept list).
+ *   2. A multipart (`FormData`) POST built from raw `File` objects — never JSON.
+ *   3. A re-entrancy guard plus an `AbortController` so an unmount mid-flight
+ *      is cancelled cleanly and `AbortError` is swallowed.
+ */
+
 export interface UseFileUploadOptions {
+  /** Upload endpoint. Resolved at call time so it can come from config/env. */
   uploadUrl?: string;
+  /** Comma separated accept list, e.g. `image/*,.pdf`. */
   accept?: string;
+  /** Maximum allowed file size in megabytes. */
   maxSizeMB?: number;
+  /** Allow selecting more than one file. */
   multiple?: boolean;
+  /** Reset the selection after a successful upload. */
   clearOnSuccess?: boolean;
   successMessage?: string;
   emptySelectionMessage?: string;
@@ -14,6 +30,7 @@ export interface UseFileUploadOptions {
 }
 
 export interface UseFileUploadResult {
+  /** The first selected file (or `null` when nothing is chosen). */
   file: File | null;
   selectedFiles: File[];
   previews: string[];
@@ -26,7 +43,8 @@ export interface UseFileUploadResult {
   handleRemove: () => void;
 }
 
-const isAcceptedFile = (file: File, accept?: string) => {
+/** Returns true when `file` is allowed by the (optional) accept list. */
+const isAcceptedFile = (file: File, accept?: string): boolean => {
   if (!accept || accept.trim() === '') {
     return true;
   }
@@ -52,7 +70,7 @@ const isAcceptedFile = (file: File, accept?: string) => {
 export const useFileUpload = ({
   uploadUrl,
   accept,
-  maxSizeMB,
+  maxSizeMB = 5,
   multiple = false,
   clearOnSuccess = false,
   successMessage = 'Upload successful!',
@@ -68,51 +86,43 @@ export const useFileUpload = ({
   const [error, setError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
-  const uploadInFlightRef = useRef(false);
+  // Re-entrancy guard shared with the consuming component. The component may use
+  // its own ref too, but this one protects the hook's own `handleUpload`.
+  const uploadingRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const previewsRef = useRef<string[]>([]);
 
-  const replacePreviews = useCallback((nextPreviews: string[]) => {
+  /** Drop every preview URL we created and clear the <input> value. */
+  const clearSelection = useCallback(() => {
     previewsRef.current.forEach((url) => {
       if (url) {
         URL.revokeObjectURL(url);
       }
     });
-    previewsRef.current = nextPreviews;
-    setPreviews(nextPreviews);
-  }, []);
-
-  const resetSelection = useCallback(() => {
+    previewsRef.current = [];
     setSelectedFiles([]);
-    replacePreviews([]);
+    setPreviews([]);
     if (inputRef.current) {
       inputRef.current.value = '';
     }
-  }, [replacePreviews]);
+  }, []);
 
+  /** Validate + store a batch of files, honouring the shared validation contract. */
   const selectFiles = useCallback(
     (files: File[]) => {
+      const maxBytes = maxSizeMB * 1024 * 1024;
       const validFiles: File[] = [];
-      const errors: string[] = [];
-      const candidates = multiple ? files : files.slice(0, 1);
-      const maxBytes =
-        maxSizeMB !== undefined && Number.isFinite(maxSizeMB) && maxSizeMB > 0
-          ? maxSizeMB * 1024 * 1024
-          : null;
+      const invalidFileNames: string[] = [];
 
-      if (!multiple && files.length > 1) {
-        errors.push('Only one file can be selected.');
-      }
-
-      for (const file of candidates) {
-        if (maxBytes !== null && file.size > maxBytes) {
-          errors.push(`File "${file.name}" exceeds ${maxSizeMB}MB limit.`);
+      // Exactly one validation loop over `files`, per the shared contract.
+      for (const file of files) {
+        if (file.size > maxBytes) {
+          invalidFileNames.push(file.name);
           continue;
         }
 
         if (!isAcceptedFile(file, accept)) {
-          errors.push(`File "${file.name}" is not an accepted file type.`);
           continue;
         }
 
@@ -122,21 +132,35 @@ export const useFileUpload = ({
       setMessage(null);
 
       if (validFiles.length === 0) {
-        setError(errors.length > 0 ? errors.join(' ') : 'No valid files selected.');
-        resetSelection();
+        setError(
+          invalidFileNames.length > 0
+            ? `File${invalidFileNames.length === 1 ? '' : 's'} "${invalidFileNames.join(
+                ', ',
+              )}" exceed${invalidFileNames.length === 1 ? 's' : ''} ${maxSizeMB}MB limit.`
+            : 'No valid files selected.',
+        );
+        clearSelection();
         return;
       }
+
+      setError(
+        invalidFileNames.length > 0
+          ? `Skipped oversized file${invalidFileNames.length === 1 ? '' : 's'}: ${invalidFileNames.join(
+              ', ',
+            )}.`
+          : null,
+      );
 
       const nextPreviews = validFiles.map((file) =>
         file.type.startsWith('image/') ? URL.createObjectURL(file) : '',
       );
 
-      setError(errors.length > 0 ? errors.join(' ') : null);
       setSelectedFiles(validFiles);
-      replacePreviews(nextPreviews);
+      previewsRef.current = nextPreviews;
+      setPreviews(nextPreviews);
       onFilesSelected?.(validFiles);
     },
-    [accept, maxSizeMB, multiple, onFilesSelected, replacePreviews, resetSelection],
+    [accept, clearSelection, maxSizeMB, multiple, onFilesSelected],
   );
 
   const handleFileChange = useCallback(
@@ -147,7 +171,9 @@ export const useFileUpload = ({
   );
 
   const handleUpload = useCallback(async () => {
-    if (!uploadUrl) {
+    const endpoint = (uploadUrl ?? '').trim();
+
+    if (!endpoint) {
       setError('Upload URL is not configured.');
       return;
     }
@@ -157,11 +183,12 @@ export const useFileUpload = ({
       return;
     }
 
-    if (uploadInFlightRef.current) {
+    // Synchronous guard so a fast double-click cannot start two uploads.
+    if (uploadingRef.current) {
       return;
     }
+    uploadingRef.current = true;
 
-    uploadInFlightRef.current = true;
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
@@ -177,7 +204,7 @@ export const useFileUpload = ({
         formData.append(fieldName, file, file.name);
       }
 
-      const response = await fetch(uploadUrl, {
+      const response = await fetch(endpoint, {
         method: 'POST',
         body: formData,
         signal: controller.signal,
@@ -190,11 +217,12 @@ export const useFileUpload = ({
       if (isMountedRef.current) {
         setMessage(successMessage);
         if (clearOnSuccess) {
-          resetSelection();
+          clearSelection();
         }
         onUploadSuccess?.();
       }
     } catch (uploadError) {
+      // An aborted request is expected on unmount; treat it as a no-op.
       if (uploadError instanceof Error && uploadError.name === 'AbortError') {
         return;
       }
@@ -211,7 +239,7 @@ export const useFileUpload = ({
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
-        uploadInFlightRef.current = false;
+        uploadingRef.current = false;
         if (isMountedRef.current) {
           setIsUploading(false);
         }
@@ -223,24 +251,24 @@ export const useFileUpload = ({
     multiple,
     onUploadError,
     onUploadSuccess,
-    resetSelection,
+    clearSelection,
     selectedFiles,
     successMessage,
     uploadUrl,
   ]);
 
   const handleRemove = useCallback(() => {
-    resetSelection();
+    clearSelection();
     setError(null);
     setMessage(null);
-  }, [resetSelection]);
+  }, [clearSelection]);
 
   useEffect(() => {
     isMountedRef.current = true;
 
     return () => {
       isMountedRef.current = false;
-      uploadInFlightRef.current = false;
+      uploadingRef.current = false;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       previewsRef.current.forEach((url) => {
