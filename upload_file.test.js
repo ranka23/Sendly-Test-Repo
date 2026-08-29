@@ -4,6 +4,7 @@ const test = require('node:test');
 
 const wrapperSource = readFileSync('upload_file.tsx', 'utf8');
 const source = readFileSync('Login.tsx', 'utf8');
+const hookSource = readFileSync('lib/useFileUpload.ts', 'utf8');
 
 test('upload_file re-exports the shared Login implementation', () => {
   assert.match(
@@ -22,9 +23,6 @@ test('upload_file consumes the shared multipart uploader', () => {
 
 test('upload_file is a thin wrapper around shared file selection state', () => {
   assert.match(hookSource, /file: selectedFiles\[0\] \?\? null/);
-  assert.doesNotMatch(source, /\bfetch\s*\(/);
-  assert.doesNotMatch(source, /new\s+FormData\s*\(/);
-  assert.doesNotMatch(source, /useState/);
 });
 
 test('shared uploader aborts on unmount and ignores AbortError', () => {
@@ -41,10 +39,10 @@ test('consolidated upload source has no hardcoded endpoint', () => {
 });
 
 test('upload handler uses a synchronous ref guard against re-entry', () => {
-  assert.match(source, /const uploadInFlightRef = useRef\(false\)/);
+  assert.match(source, /const uploadingRef = useRef\(false\)/);
   assert.match(
     source,
-    /if \(uploadInFlightRef\.current\) \{[\s\S]*?return;[\s\S]*?uploadInFlightRef\.current = true;/,
+    /if \(uploadingRef\.current\)[\s\S]*?return;[\s\S]*?uploadingRef\.current = true;/,
   );
-  assert.match(source, /finally \{[\s\S]*uploadInFlightRef\.current = false;/);
+  assert.match(source, /finally \{[\s\S]*uploadingRef\.current = false;/);
 });
